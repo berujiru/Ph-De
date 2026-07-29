@@ -18,9 +18,11 @@ interface MainMenuProps {
   onStore: () => void;
   onInventory: () => void;
   onAchievements: () => void;
+  onAccount: () => void;
 }
 
 import { getHope, getPermits, subscribeMetaState } from '../../game/data/metaState';
+import { useAuth } from '../hooks/useAuth';
 
 const MARKER_FONT = '"Segoe Print", "Bradley Hand", "Comic Sans MS", cursive';
 
@@ -429,10 +431,67 @@ function PlacardButton({ icon, label, sublabel, tilt, onClick }: {
   );
 }
 
-export function MainMenu({ onPlay, onStore, onInventory, onAchievements }: MainMenuProps) {
+/** Round account control for the top strip. Shows a `!` badge until the player
+ *  has an account, hinting that local progress isn't backed up yet. Renders
+ *  nothing when accounts aren't configured in this build. */
+function AccountButton({ onClick }: { onClick: () => void }) {
+  const { status, available } = useAuth();
+  if (!available) return null;
+  const needsAccount = status === 'signedOut';
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={needsAccount ? 'Account — sign in to save progress' : 'Account'}
+      style={{
+        position: 'relative',
+        marginRight: 'auto',
+        width: 44,
+        height: 44,
+        borderRadius: 999,
+        border: `1px solid ${needsAccount ? theme.colors.accent : theme.colors.borderGlass}`,
+        background: theme.colors.surfaceGlass,
+        backdropFilter: 'blur(12px)',
+        color: theme.colors.textPrimary,
+        cursor: 'pointer',
+        fontSize: 20,
+        lineHeight: 1,
+        boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+      }}
+    >
+      👤
+      {needsAccount && (
+        <span
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            top: -4,
+            right: -4,
+            minWidth: 18,
+            height: 18,
+            padding: '0 4px',
+            borderRadius: 999,
+            background: theme.colors.danger,
+            color: '#fff',
+            fontSize: 12,
+            fontWeight: 900,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            boxShadow: '0 0 8px rgba(220,38,38,0.7)',
+          }}
+        >
+          !
+        </span>
+      )}
+    </button>
+  );
+}
+
+export function MainMenu({ onPlay, onStore, onInventory, onAchievements, onAccount }: MainMenuProps) {
   const [, forceUpdate] = useReducer((x) => x + 1, 0);
   useEffect(() => subscribeMetaState(forceUpdate), []);
-  
+
   const hope = getHope();
   const permits = getPermits();
 
@@ -512,6 +571,7 @@ export function MainMenu({ onPlay, onStore, onInventory, onAchievements }: MainM
           flexWrap: 'wrap',
         }}
       >
+        <AccountButton onClick={onAccount} />
         <BalancePill
           icon={<span style={{ color: theme.colors.gold, display: 'flex' }}><HopeCoinIcon size={22} /></span>}
           label="Hope Points"

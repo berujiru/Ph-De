@@ -23,6 +23,7 @@
     "@capacitor/android": "^8.4.1",
     "@capacitor/core": "^8.4.1",
     "@capacitor/ios": "^8.4.1",
+    "@supabase/supabase-js": "^2.111.0",
     "cordova-plugin-purchase": "^13.18.0",
     "phaser": "^4.2.0",
     "react": "^19.2.7",

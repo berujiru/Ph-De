@@ -108,13 +108,17 @@ const DEFAULT_STATE: MetaStateData = {
   lifetimeCards: 0,
 };
 
-function readStorage(): MetaStateData {
-  try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_STATE };
-    const parsed = JSON.parse(raw) as Partial<MetaStateData>;
-    const highestClearedStage = typeof parsed.highestClearedStage === 'number' ? parsed.highestClearedStage : DEFAULT_STATE.highestClearedStage;
-    return {
+/**
+ * Coerce an untrusted partial save (from localStorage OR a Supabase cloud row)
+ * into a complete, validated MetaStateData. This is where every back-compat
+ * migration lives — older saves missing newer keys silently pick up their
+ * defaults. Pure and side-effect-free so it's shared by the local read path and
+ * the cloud hydrate path (and is trivially unit-testable).
+ */
+export function normalizeMetaState(parsed: Partial<MetaStateData> | null | undefined): MetaStateData {
+  if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_STATE };
+  const highestClearedStage = typeof parsed.highestClearedStage === 'number' ? parsed.highestClearedStage : DEFAULT_STATE.highestClearedStage;
+  return {
       hope: typeof parsed.hope === 'number' ? parsed.hope : DEFAULT_STATE.hope,
       permits: typeof parsed.permits === 'number' ? parsed.permits : DEFAULT_STATE.permits,
       highestClearedStage,
@@ -158,10 +162,89 @@ function readStorage(): MetaStateData {
       heroDrops: typeof parsed.heroDrops === 'number' ? parsed.heroDrops : DEFAULT_STATE.heroDrops,
       lifetimeHope: typeof parsed.lifetimeHope === 'number' ? parsed.lifetimeHope : DEFAULT_STATE.lifetimeHope,
       lifetimeCards: typeof parsed.lifetimeCards === 'number' ? parsed.lifetimeCards : DEFAULT_STATE.lifetimeCards,
-    };
+  };
+}
+
+function readStorage(): MetaStateData {
+  try {
+    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_STATE };
+    return normalizeMetaState(JSON.parse(raw) as Partial<MetaStateData>);
   } catch {
     return { ...DEFAULT_STATE };
   }
+}
+
+/** Union two id lists, dropping duplicates while preserving first-seen order. */
+function unionIds<T>(a: T[], b: T[]): T[] {
+  return Array.from(new Set([...a, ...b]));
+}
+
+/** Per-key max of two number maps (missing key counts as 0 / the other value). */
+function maxMerge<K extends string | number>(a: Record<K, number>, b: Record<K, number>): Record<K, number> {
+  const out = { ...a } as Record<K, number>;
+  for (const k of Object.keys(b) as K[]) out[k] = Math.max(a[k] ?? 0, b[k]);
+  return out;
+}
+
+/**
+ * Best-of merge of two saves — used when a guest's local progress and an
+ * account's cloud save must be combined so nothing is lost. Currencies and
+ * lifetime counters take the higher value; cleared stages, encounters,
+ * achievements and IAP ledgers are unioned; per-hero cards/levels and per-stage
+ * stars take the higher of the two. Daily-claim / ad-watch state keeps the more
+ * recent day's record (so a merge can never re-open an already-claimed day).
+ */
+export function mergeMetaState(a: MetaStateData, b: MetaStateData): MetaStateData {
+  // Daily-claim + ad-watch: keep whichever save's day is later; on a tie, the
+  // higher ad count. This preserves the "already claimed today" guard.
+  const laterDaily = (a.lastDailyClaimDate ?? '') >= (b.lastDailyClaimDate ?? '') ? a.lastDailyClaimDate : b.lastDailyClaimDate;
+  const adFromA = (a.adWatchDate ?? '') > (b.adWatchDate ?? '');
+  const adTie = (a.adWatchDate ?? '') === (b.adWatchDate ?? '');
+  const adWatchDate = adFromA ? a.adWatchDate : b.adWatchDate;
+  const adWatchCount = adTie ? Math.max(a.adWatchCount, b.adWatchCount) : adFromA ? a.adWatchCount : b.adWatchCount;
+
+  return {
+    hope: Math.max(a.hope, b.hope),
+    permits: Math.max(a.permits, b.permits),
+    highestClearedStage: Math.max(a.highestClearedStage, b.highestClearedStage),
+    clearedStages: unionIds(a.clearedStages, b.clearedStages),
+    stageStars: maxMerge(a.stageStars, b.stageStars),
+    storeUnlockedHeroes: unionIds(a.storeUnlockedHeroes, b.storeUnlockedHeroes),
+    heroCards: maxMerge(a.heroCards as Record<string, number>, b.heroCards as Record<string, number>),
+    heroLevels: maxMerge(a.heroLevels as Record<string, number>, b.heroLevels as Record<string, number>),
+    encounteredEnemies: unionIds(a.encounteredEnemies, b.encounteredEnemies),
+    lastDailyClaimDate: laterDaily,
+    adWatchDate,
+    adWatchCount,
+    iapProcessedTxIds: unionIds(a.iapProcessedTxIds, b.iapProcessedTxIds).slice(-MAX_IAP_TX_HISTORY),
+    unlockedAchievements: unionIds(a.unlockedAchievements, b.unlockedAchievements),
+    battlesPlayed: Math.max(a.battlesPlayed, b.battlesPlayed),
+    battlesWon: Math.max(a.battlesWon, b.battlesWon),
+    flawlessWins: Math.max(a.flawlessWins, b.flawlessWins),
+    bossesDefeated: Math.max(a.bossesDefeated, b.bossesDefeated),
+    heroDrops: Math.max(a.heroDrops, b.heroDrops),
+    lifetimeHope: Math.max(a.lifetimeHope, b.lifetimeHope),
+    lifetimeCards: Math.max(a.lifetimeCards, b.lifetimeCards),
+  };
+}
+
+/**
+ * Rough "has this player actually done anything?" check — used to decide whether
+ * a guest's local save is worth prompting about before a cloud save overwrites
+ * it. Compares the progress-bearing fields against a pristine DEFAULT_STATE.
+ */
+export function hasMeaningfulProgress(s: MetaStateData): boolean {
+  return (
+    s.highestClearedStage > 0 ||
+    s.clearedStages.length > 0 ||
+    s.battlesPlayed > 0 ||
+    s.lifetimeHope > 0 ||
+    s.lifetimeCards > 0 ||
+    s.storeUnlockedHeroes.length > 0 ||
+    s.unlockedAchievements.length > 0 ||
+    Object.keys(s.heroLevels).length > 0
+  );
 }
 
 function writeStorage(state: MetaStateData): void {
@@ -189,6 +272,18 @@ export function subscribeMetaState(cb: () => void): () => void {
 // Getters
 export function getMetaState(): MetaStateData {
   return state;
+}
+
+/**
+ * Replace the whole in-memory save with a validated one — the cloud→local seam.
+ * The cloud-save layer calls this after fetching (and, if needed, merging) an
+ * account's Supabase row. It runs through the same normalize + notify path as a
+ * local read, so it persists to localStorage and re-renders every subscriber
+ * without any UI consumer needing to know a network sync happened.
+ */
+export function hydrateMetaState(data: Partial<MetaStateData>): void {
+  state = normalizeMetaState(data);
+  notify();
 }
 
 export function getHope(): number {

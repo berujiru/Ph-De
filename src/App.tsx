@@ -1,6 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { GameCanvas } from './ui/GameCanvas';
 import { MainMenu } from './ui/mockups/MainMenu';
+import { AccountScreen } from './ui/mockups/AccountScreen';
+import { CloudSyncConflict } from './ui/components/CloudSyncConflict';
 import { RallyScreen } from './ui/components/RallyScreen';
 import { CampaignMap } from './ui/mockups/CampaignMap';
 import { SariSariStore } from './ui/mockups/SariSariStore';
@@ -14,7 +16,9 @@ import { AchievementToast } from './ui/components/AchievementToast';
 import { RallyLoadingOverlay } from './ui/components/RallyLoadingOverlay';
 import { theme } from './ui/theme';
 import { uiToGameEvents } from './game/core/GameEvents';
-import { spendPermit } from './game/data/metaState';
+import { spendPermit, type MetaStateData } from './game/data/metaState';
+import { initAuth } from './services/auth';
+import { onSignedIn, onSignedOut, type ConflictChoice, type ConflictResolver } from './services/cloudSave';
 // Side-effect import: registers the achievement evaluator on the meta-state
 // store so unlocks are checked from app boot, even before the screen is opened.
 import './game/data/achievements';
@@ -24,7 +28,7 @@ import { MUSIC } from './game/data/soundRegistry';
 import './App.css';
 
 function App() {
-  const [currentView, setCurrentView] = useState<'loading' | 'main' | 'campaign' | 'prep' | 'battle' | 'sandbox' | 'store' | 'inventory' | 'achievements'>('loading');
+  const [currentView, setCurrentView] = useState<'loading' | 'main' | 'campaign' | 'prep' | 'battle' | 'sandbox' | 'store' | 'inventory' | 'achievements' | 'account'>('loading');
   const [selectedStage, setSelectedStage] = useState<{ act: number; stageIdx: number } | null>(null);
   const [audioOpen, setAudioOpen] = useState(false);
   const [rallyReady, setRallyReady] = useState(false);
@@ -32,12 +36,46 @@ function App() {
   // out-of-permits CTA (so the player lands back on the same stage), else 'main'.
   const [storeReturnView, setStoreReturnView] = useState<'main' | 'prep'>('main');
 
+  // Guest-vs-cloud save conflict, surfaced by the cloud-save layer on sign-in.
+  const [conflict, setConflict] = useState<{ local: MetaStateData; remote: MetaStateData } | null>(null);
+  const conflictResolve = useRef<((c: ConflictChoice) => void) | null>(null);
+
   // Boot the IAP engine once on mount (idempotent). This runs the store's
   // startup replay of any consumable purchase that was approved but not yet
   // granted last session — even if the player never opens the store this run.
   useEffect(() => {
     void IapManager.init();
   }, []);
+
+  // Restore any signed-in session and drive cloud save. onSignedIn runs once per
+  // real sign-in (not on token refreshes, tracked via syncedUserId) and, when a
+  // guest's local progress clashes with an existing cloud save, defers to the
+  // conflict modal below through resolveConflict.
+  useEffect(() => {
+    const resolveConflict: ConflictResolver = (local, remote) =>
+      new Promise<ConflictChoice>((resolve) => {
+        conflictResolve.current = resolve;
+        setConflict({ local, remote });
+      });
+
+    let syncedUserId: string | null = null;
+    initAuth((session, event) => {
+      const uid = session?.user?.id ?? null;
+      if (uid && uid !== syncedUserId) {
+        syncedUserId = uid;
+        void onSignedIn(uid, resolveConflict);
+      } else if (!uid && syncedUserId && event === 'SIGNED_OUT') {
+        syncedUserId = null;
+        onSignedOut();
+      }
+    });
+  }, []);
+
+  const handleConflictChoice = (choice: ConflictChoice) => {
+    conflictResolve.current?.(choice);
+    conflictResolve.current = null;
+    setConflict(null);
+  };
 
   useEffect(() => {
     const inRally = currentView === 'battle' || currentView === 'sandbox';
@@ -95,6 +133,7 @@ function App() {
           onStore={() => { setStoreReturnView('main'); setCurrentView('store'); }}
           onInventory={() => setCurrentView('inventory')}
           onAchievements={() => setCurrentView('achievements')}
+          onAccount={() => setCurrentView('account')}
         />
       )}
       
@@ -145,6 +184,10 @@ function App() {
         <AchievementsScreen onBack={() => setCurrentView('main')} />
       )}
 
+      {currentView === 'account' && (
+        <AccountScreen onBack={() => setCurrentView('main')} />
+      )}
+
       {/* Global audio settings — reachable from any screen (loading excepted). */}
       {currentView !== 'loading' && (
         <button
@@ -174,6 +217,11 @@ function App() {
       )}
 
       {audioOpen && <AudioSettings onClose={() => setAudioOpen(false)} />}
+
+      {/* Guest-vs-cloud save conflict — blocks until the player picks a save. */}
+      {conflict && (
+        <CloudSyncConflict local={conflict.local} remote={conflict.remote} onChoose={handleConflictChoice} />
+      )}
 
       {/* Global achievement-unlock toast — non-blocking, over every screen. */}
       <AchievementToast />
